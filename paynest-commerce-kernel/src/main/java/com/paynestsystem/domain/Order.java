@@ -66,7 +66,18 @@ public class Order {
         return total;
     }
 
+    /** A readable receipt for this order, using the current total. */
     public String printSummary() {
+        return buildSummary(calculateTotal());
+    }
+
+    /**
+     * Builds the receipt around a total that has already been calculated.
+     * {@link #checkout} passes in the same amount it charges, so the printed
+     * Grand Total and the charged amount come from one calculation and
+     * cannot drift apart.
+     */
+    private String buildSummary(BigDecimal total) {
         StringBuilder sb = new StringBuilder();
         sb.append("Order #").append(id)
                 .append(" for ").append(customer.getName())
@@ -85,7 +96,7 @@ public class Order {
         }
 
         sb.append("  ").append("-".repeat(36)).append(System.lineSeparator());
-        sb.append(String.format("  %-24s %10s%n", "Grand Total", Money.formatRand(calculateTotal())));
+        sb.append(String.format("  %-24s %10s%n", "Grand Total", Money.formatRand(total)));
         return sb.toString();
     }
 
@@ -116,9 +127,10 @@ public class Order {
             throw new IllegalStateException("Order #" + id + " has no items to check out");
         }
 
+        // Calculated once: this exact value is both printed and charged.
         BigDecimal amount = calculateTotal();
 
-        System.out.println(printSummary());
+        System.out.println(buildSummary(amount));
 
         boolean success = paymentProcessor.processPayment(paymentMethod, amount);
 
