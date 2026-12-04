@@ -189,3 +189,192 @@ Using a big method with if/else or switch statements for every payment type woul
      ||           ||            ||
       CardPayment  EftPayment  WalletPayment
 ```
+
+## Capstone 4: smart rails selection and transaction risk
+
+PayNest now connects to two upstream processors, **Provider A** and **Provider B**.
+For every bank-scoped payment attempt (a `Transaction`: amount, bank, timestamp) the
+router answers three questions: **which provider**, **what risk posture**, and **why**.
+
+> A *provider* is the upstream processor that moves the money. It is not the
+> customer's payment rail (`payment` package: card, EFT, wallet), which is a different idea.
+
+### Run it and test it
+
+```bash
+cd paynest-commerce-kernel
+mvn compile
+java -cp target/classes com.paynestsystem.app.RoutingDemo   # six scenarios, one audit line each
+mvn clean test                                                # 193 tests: 61 from Capstones 1-3, 132 new
+```
+
+The pom pins `exec:java` to the Capstone 1/3 demo, so run the routing demo with `java -cp`
+as above (or press Run above `main` in `RoutingDemo.java` in VS Code).
+
+### Where things live
+
+```
+  app        RoutingDemo           composition root: the only place that names ProviderA / ProviderB
+   |
+  service    TransactionRouter     risk -> route -> log
+   |
+  routing    DefaultRoutingEngine, RouteDecision, DecisionLogger
+   |
+  rules      RoutingRule, BankSupportRule, AmountRoutingRule, FallbackRule, StandardRules
+  risk       BasicRiskEvaluator, TransactionHistory
+  providers  PaymentProvider, BasePaymentProvider, ProviderA, ProviderB
+   |
+  config     RoutingConfig         every threshold, bank set and ordering lives here
+  domain     Transaction           BigDecimal amount (exact money, as in Capstone 3)
+```
+
+`RoutingArchitectureTest` reads the sources and fails the build if a layer imports one it
+should not, if anything except `app` names `ProviderA`/`ProviderB`, or if a money amount
+or duration is built anywhere outside `RoutingConfig`.
+
+### Rule priority
+
+**A lower priority number runs first and wins.** The engine sorts rules by priority (then by
+name), so the same input always runs the same rules in the same order.
+
+| Priority | Rule | Kind | What it does |
+|---|---|---|---|
+| 10 | `BankSupportRule` | GATE | The bank must be served by some provider. If not, stop: no provider, `fallbackUsed=false`. |
+| 20 | `AmountRoutingRule(PROVIDER_A)` | ROUTE | Amounts up to and including R1,000.00 nominate Provider A (the cheap rail for small payments). |
+| 30 | `AmountRoutingRule(PROVIDER_B)` | ROUTE | Amounts above R1,000.00 nominate Provider B. |
+| 90 | `FallbackRule` | FALLBACK | Consulted only if no ROUTE rule produced a usable provider. |
+
+A nominated provider is *usable* when it is registered, available and serves the bank.
+
+```
+transaction
+   |
+   v
+[10 BankSupportRule]--- bank unsupported ---> NO PROVIDER, fallbackUsed=false  (stop)
+   | supported
+   v
+[20 / 30 amount rules] -- a nominee is usable --> choose it (lowest priority number wins), fallbackUsed=false
+   | none usable
+   v
+[90 FallbackRule] ------- a fallback provider is usable --> choose it, fallbackUsed=true
+   | none usable
+   v
+NO PROVIDER, fallbackUsed=true  (fallback was engaged but found nothing)
+```
+
+**Unsupported bank vs fallback** (the brief treats these differently):
+
+| Situation | Provider | `fallbackUsed` | The reason says |
+|---|---|---|---|
+| Bank not supported by any provider | none | `false` | which bank, and that no provider supports it |
+| Bank supported, a primary provider is usable | that provider | `false` | which rule matched and why |
+| Bank supported, no primary usable, a fallback is | the fallback | `true` | why each primary was skipped, and that fallback engaged |
+| Bank supported, nothing usable at all | none | `true` | fallback engaged but found no provider |
+
+**Conflict policy (deterministic).** If several ROUTE rules produce usable providers, the winner
+is decided by, in order: the lower rule priority number, then the provider's position in
+`RoutingConfig.providerPriority`, then provider name, then rule name. The reason names the
+winner and says which of these decided it.
+
+### Policy lives in `RoutingConfig`
+
+| Setting | Value | Used for |
+|---|---|---|
+| `smallAmountMax` | R1,000.00 | the A / B split (the threshold itself belongs to A) |
+| `riskMediumFrom` / `riskHighFrom` | R5,000.00 / R20,000.00 | amount tiers for risk |
+| velocity | 3 attempts in 10 minutes | raises risk one level |
+| Provider A banks | FNB, ABSA, STANDARD | bank support |
+| Provider B banks | FNB, ABSA, STANDARD, NEDBANK, CAPITEC | bank support |
+| `providerPriority` | A, B | tie-break preference |
+| `fallbackProviders` | B, A | fallback order |
+
+`RoutingConfigTest` locks these numbers, so changing one turns a test red on purpose.
+
+### Risk mapping
+
+Every `RiskLevel` is derived from stated inputs by `BasicRiskEvaluator`:
+
+1. **Amount tier:** below R5,000.00 is `LOW`; from R5,000.00 up to R20,000.00 is `MEDIUM`; from R20,000.00 is `HIGH`.
+2. **Velocity:** count this attempt plus earlier attempts from the same bank in the 10 minutes
+   ending at this attempt (both ends included). If the count reaches 3, the level goes up one
+   step, capped at `HIGH`.
+
+Risk is a label for downstream review, not a routing input, and it is assessed before routing,
+so an attempt that cannot be routed still carries one.
+
+### Two decision traces (replayable from this note)
+
+**Trace 1: fallback.** Input: R300.00 from FNB at `2026-12-03T10:03:00Z`, with Provider A switched off.
+
+| Step | Rule | Result |
+|---|---|---|
+| 1 | `BankSupportRule` (10) | matched: FNB is supported by PROVIDER_A, PROVIDER_B |
+| 2 | `AmountRoutingRule(PROVIDER_A)` (20) | matched: R300.00 is within the band up to R1,000.00; nominee skipped because PROVIDER_A is unavailable |
+| 3 | `AmountRoutingRule(PROVIDER_B)` (30) | did not match: R300.00 is outside the band above R1,000.00 |
+| 4 | no primary provider qualified, so fallback engaged | |
+| 5 | `FallbackRule` (90) | matched: FNB is served by PROVIDER_B, PROVIDER_A; PROVIDER_B is usable |
+
+Decision: **PROVIDER_B, `fallbackUsed=true`**, risk `LOW` (R300.00 is under R5,000.00 and under 3 attempts).
+
+**Trace 2: unsupported bank.** Input: R750.00 from UNKNOWN_BANK at `2026-12-03T10:02:00Z`.
+
+| Step | Rule | Result |
+|---|---|---|
+| 1 | `BankSupportRule` (10) | did not match: no configured provider supports bank UNKNOWN_BANK |
+| 2 | routing stops; the amount rules and `FallbackRule` never run | |
+
+Decision: **no provider, `fallbackUsed=false`**, risk `LOW`. Fallback is never tried for an unsupported bank.
+
+### Sample audit lines (real output of `RoutingDemo`)
+
+One line per decision, with the rules that actually ran, in order. Low amount, unsupported bank, fallback:
+
+```
+[RouteDecision] at=2026-12-03T10:00:00Z bank=FNB amount=R500.00 risk=LOW provider=PROVIDER_A fallback=false rules=[BankSupportRule, AmountRoutingRule(PROVIDER_A), AmountRoutingRule(PROVIDER_B)] reason=BankSupportRule matched (bank FNB is supported by PROVIDER_A, PROVIDER_B); AmountRoutingRule(PROVIDER_A) matched (amount R500.00 is within the band up to R1,000.00); AmountRoutingRule(PROVIDER_B) did not match (amount R500.00 is outside the band above R1,000.00); selected PROVIDER_A via AmountRoutingRule(PROVIDER_A) (the only qualified candidate)
+[RouteDecision] at=2026-12-03T10:02:00Z bank=UNKNOWN_BANK amount=R750.00 risk=LOW provider=NONE fallback=false rules=[BankSupportRule] reason=BankSupportRule did not match (no configured provider supports bank UNKNOWN_BANK); no provider selected: BankSupportRule rejected the transaction, so routing stopped and fallback was not consulted
+[RouteDecision] at=2026-12-03T10:03:00Z bank=FNB amount=R300.00 risk=LOW provider=PROVIDER_B fallback=true rules=[BankSupportRule, AmountRoutingRule(PROVIDER_A), AmountRoutingRule(PROVIDER_B), FallbackRule] reason=BankSupportRule matched (bank FNB is supported by PROVIDER_A, PROVIDER_B); AmountRoutingRule(PROVIDER_A) matched (amount R300.00 is within the band up to R1,000.00); skipped PROVIDER_A: provider is unavailable; AmountRoutingRule(PROVIDER_B) did not match (amount R300.00 is outside the band above R1,000.00); no primary provider qualified, so fallback engaged; FallbackRule matched (bank FNB is served by fallback provider(s) PROVIDER_B, PROVIDER_A); selected PROVIDER_B via FallbackRule as the fallback provider
+```
+
+### Design decisions and trade-offs
+
+- **Three rule kinds (GATE, ROUTE, FALLBACK) instead of one `matches()` boolean.** The brief treats
+  an unsupported bank differently from a fallback, and one boolean cannot say which. The cost is
+  four extra `default` methods on `RoutingRule`, so a rule written against the original two-method
+  contract still compiles.
+- **Rules name providers by id, not by class.** Rules and the engine never import a concrete
+  provider, which `RoutingArchitectureTest` enforces. The cost is that a mistyped id is only found
+  at run time; the engine then reports "not a registered provider" and a test locks that.
+- **Every ROUTE rule runs (no early exit)** so that a conflict between two usable providers can be
+  explained in the reason. The cost is a little extra work per decision.
+- **`fallbackUsed` means "the fallback path engaged".** It is `true` even if the fallback found
+  nothing, and `false` only for an unsupported bank or when no fallback rule is configured.
+- **Velocity is counted per bank**, because `Transaction` carries no customer id. History is in
+  memory; a repository would replace `InMemoryTransactionHistory` behind the same interface.
+- **No silent default provider.** A provider is never picked for being first in a list; ties are
+  settled by the declared order above, and "no provider" is a valid, explained outcome.
+- **Compatibility with the skeleton.** `RouteDecision`'s four-argument constructor and getters,
+  `DefaultRoutingEngine(rules, providers)` and the original two-method `RoutingRule` and
+  `PaymentProvider` contracts still work. New behaviour is added through overloads and `default` methods.
+
+### If PayNest signs Provider C next month
+
+1. `RoutingConfig`: add its bank set, and its place in `providerPriority` and `fallbackProviders`.
+2. Add one class: `ProviderC extends BasePaymentProvider`.
+3. Add one rule line in `StandardRules.create`, for example
+   `AmountRoutingRule.above(25, "PROVIDER_C", threshold)`; its priority number says where it ranks.
+4. Register `ProviderC` in the composition root (`RoutingDemo`).
+
+**What stays stable:** `DefaultRoutingEngine`, `RouteDecision`, `DecisionLogger`, `TransactionRouter`
+and every existing rule. `DefaultRoutingEngineTest` proves it with a test-only Provider C.
+
+### What the Capstone 4 tests cover
+
+- `TransactionTest`, `RoutingConfigTest`: exact money, validation, the locked policy numbers, missing settings fail loudly
+- `ProviderTest`: availability toggle, typed outcomes (`APPROVED`, `UNAVAILABLE`, `BANK_NOT_SUPPORTED`)
+- `BasicRiskEvaluatorTest`: every tier boundary, velocity (count, window edges, cap at HIGH, switched off)
+- `RoutingRulesTest`: amount band boundaries with no gap or overlap, gate and fallback predicates, the priority order
+- `DefaultRoutingEngineTest`: low amount, unsupported bank, fallback, provider down, all providers down, no fallback rule,
+  priority and tie-break cases, order-independence, a config change flipping a route, Provider C plugging in
+- `RouteDecisionTest`, `DecisionLoggerTest`, `TransactionRouterTest`: the decision contract, one readable line per decision, risk attached and logged
+- `RoutingDemoTest`: the three required scenarios, plus high risk and velocity
+- `RoutingArchitectureTest`: the dependency rule, only `app` names a provider, no policy numbers outside config
